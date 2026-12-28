@@ -1,29 +1,97 @@
 {
   "config": {
     "step": {
-      "user": {
-        "title": "设置千鸟物联摄像头",
-        "description": "填写摄像头局域网 IP、DID 与设备密码。这些凭据仅保存在本地 Home Assistant 配置中。",
+      "intro": {
+        "title": "千鸟物联摄像头初始化向导",
+        "description": "本向导将帮助您完成 IP、DID 与设备密码的获取并接入 Home Assistant。\n\n1. 获取 IP：在「千鸟物联」App 的设备信息页查看，或在路由器 DHCP 客户端列表中查找型号 MC6321 / 厂商 Dayun Links 的设备；也可直接选择下一步的「自动扫描」，向导会通过局域网 UDP 32108 广播自动找出摄像头 IP。\n2. 获取 DID：DID 是 20 位设备编号（通常以 CFMS- 开头）。自动扫描结果会直接附带 DID；也可在 App 设备信息或设备二维码/标签中查看。\n3. 获取设备密码：这里需要的是「设备配对密码」，不是 App 登录密码。若您已在 App 中完成配网，可在设备信息/分享页面查看，或从旧版 Home Assistant 本地配置中迁移；如忘记密码，可在 App 中重新配网获取新密码，无需复位摄像头。\n4. WebDAV 备份（可选）：可在向导中一并配置，或稍后在「集成 → 配置」中开启实时 MP4 短片段备份。\n\n所有凭据仅保存在本机 Home Assistant 配置中，不会写入任何代码或上传仓库。",
+        "data": {
+          "action": "初始化方式"
+        }
+      },
+      "discover": {
+        "title": "自动扫描局域网摄像头",
+        "description": "已发现 {count} 台千鸟物联设备。请选择设备并输入设备配对密码，向导会立即校验登录。",
+        "data": {
+          "device": "摄像头（IP 与 DID）",
+          "password": "设备配对密码",
+          "configure_webdav": "同时配置 WebDAV 实时备份",
+          "retry": "重新扫描"
+        }
+      },
+      "manual": {
+        "title": "手动填写设备信息",
+        "description": "IP 可在路由器 DHCP 列表或 App 设备信息中查看；DID 为 20 位设备编号（可留空，校验登录时自动读取）；密码为设备配对密码。",
         "data": {
           "host": "摄像头 IP 地址",
-          "did": "设备 DID（可选，仅用于识别）",
-          "password": "设备密码"
+          "did": "设备 DID（可留空自动读取）",
+          "password": "设备配对密码",
+          "configure_webdav": "同时配置 WebDAV 实时备份"
+        }
+      },
+      "webdav_setup": {
+        "title": "配置 WebDAV 实时备份",
+        "description": "视频将以 MP4 短片段按日期目录保存到 WebDAV。可在集成页面通过「WebDAV 实时备份」开关随时启停。",
+        "data": {
+          "webdav_url": "WebDAV 地址",
+          "webdav_user": "用户名",
+          "webdav_password": "密码",
+          "webdav_folder": "远端保存目录",
+          "segment_seconds": "每个 MP4 片段时长（秒）",
+          "retention_days": "远端保留天数",
+          "verify_ssl": "校验 SSL 证书（自签名可关闭）",
+          "backup_enabled": "启用实时备份"
         }
       }
     },
+    "error": {
+      "no_devices": "未扫描到摄像头。请确认摄像头与 HA 在同一局域网、已通电联网，然后重新扫描或改用手动填写。",
+      "invalid_auth": "设备密码校验失败，请填写「千鸟物联」App 中的设备配对密码（不是 App 登录密码）。",
+      "webdav_error": "无法连接 WebDAV，请检查地址、账号、密码与 SSL 设置。"
+    },
     "abort": {
-      "already_configured": "该摄像头已配置"
+      "already_configured": "该摄像头已添加到 Home Assistant。可在集成的「配置」中修改参数或开启 WebDAV 备份。"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "修改摄像头设置",
+        "title": "千鸟物联摄像头设置",
+        "description": "可修改摄像头 IP、DID、设备配对密码，或进入 WebDAV 备份设置。",
         "data": {
           "host": "摄像头 IP 地址",
-          "did": "设备 DID（可选）",
-          "password": "设备密码"
+          "did": "设备 DID",
+          "password": "设备配对密码",
+          "edit_webdav": "修改 WebDAV 实时备份设置"
         }
+      },
+      "webdav": {
+        "title": "WebDAV 实时备份设置",
+        "description": "MP4 短片段实时上传；也可使用设备页上的「WebDAV 实时备份」开关随时启停。",
+        "data": {
+          "webdav_url": "WebDAV 地址",
+          "webdav_user": "用户名",
+          "webdav_password": "密码",
+          "webdav_folder": "远端保存目录",
+          "segment_seconds": "每个 MP4 片段时长（秒）",
+          "retention_days": "远端保留天数",
+          "verify_ssl": "校验 SSL 证书（自签名可关闭）",
+          "backup_enabled": "保存后开启实时备份"
+        }
+      }
+    },
+    "error": {
+      "webdav_error": "无法连接 WebDAV，请检查地址、账号、密码与 SSL 设置。"
+    }
+  },
+  "entity": {
+    "switch": {
+      "webdav_backup": {
+        "name": "WebDAV 实时备份"
+      }
+    },
+    "button": {
+      "backup_now": {
+        "name": "立即上传当前备份片段"
       }
     }
   }

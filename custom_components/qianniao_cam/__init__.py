@@ -1,12 +1,16 @@
 """Self-contained LAN-direct integration for QianNiao / V360 Pro dual-lens PTZ camera.
 
 Uses only the Python standard library plus PyAV/Pillow bundled with Home Assistant.
-No external daemon, ffmpeg process, relay container or cloud access is required.
+No external daemon, ffmpeg service, relay container or cloud access is required for
+live viewing and PTZ. Optional WebDAV backup uses the ffmpeg binary bundled with HA.
 """
 from __future__ import annotations
 
 import collections
+import datetime as dt
+import io
 import logging
+import os
 import socket
 import struct
 import threading
@@ -16,15 +20,20 @@ import av
 import voluptuous as vol
 from PIL import Image
 
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, SOURCE_IMPORT
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
+
+from . import controls
+from .webdav_backup import HEVESegmentRecorder, WebDAVClient
 
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "qianniao_cam"
-PLATFORMS = ("camera", "button")
+PLATFORMS = ("camera", "button", "switch", "select", "number")
 CONFIG_SCHEMA = vol.Schema(
     {
         vol.Optional(DOMAIN): vol.Schema(
@@ -68,6 +77,10 @@ DIRECTIONS = {
     "down-left": 5, "right": 6, "up-right": 7, "down-right": 8,
 }
 
+DEFAULT_WEBDAV_FOLDER = "qianniao_cam"
+CARD_PATH = "/qianniao_ptz_card.js"
+_CARD_REGISTERED = False
+
 
 def _command_frame(cid: int, payload: bytes = b"") -> bytes:
     return struct.pack("<IIIIII", MAGIC, len(payload), cid, 0, 0, 0) + payload
@@ -81,8 +94,49 @@ def _login_payload(password: str) -> bytes:
     return bytes(out)
 
 
+def discover_cameras(timeout: float = 2.5) -> list[dict[str, str]]:
+    """Broadcast PPCS discovery on local subnets; return [{ip, did}]."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.bind(("0.0.0.0", 0))
+    s.settimeout(0.2)
+    targets = {("255.255.255.255", 32108)}
+    try:
+        local_ip = socket.gethostbyname(socket.gethostname())
+        if not local_ip.startswith("127."):
+            targets.add((local_ip.rsplit(".", 1)[0] + ".255", 32108))
+    except OSError:
+        pass
+    try:
+        for addr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = addr[4][0]
+            if not ip.startswith("127."):
+                targets.add((ip.rsplit(".", 1)[0] + ".255", 32108))
+    except OSError:
+        pass
+    found: dict[str, str] = {}
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for target in targets:
+            try:
+                s.sendto(F1_30, target)
+            except OSError:
+                pass
+        try:
+            d, a = s.recvfrom(2048)
+            if d[:2] == F1_41:
+                did = d[4:24].decode("ascii", errors="ignore").strip("\x00 ")
+                if did:
+                    found[a[0]] = did
+        except socket.timeout:
+            continue
+    s.close()
+    return [{"ip": ip, "did": did} for ip, did in sorted(found.items())]
+
+
 class CameraHub:
-    """Owns the UDP PPCS LAN session, HEVC decoder and PTZ transport."""
+    """Owns the UDP PPCS LAN session, HEVC decoder, PTZ and WebDAV backup."""
 
     def __init__(self, hass: HomeAssistant, host: str, password: str, did: str = ""):
         self.hass = hass
@@ -94,11 +148,37 @@ class CameraHub:
         self._peer = None
         self._tx = 0
         self._send_lock = threading.Lock()
+        self._tx_lock = threading.Lock()
+        self._pending: dict[int, list[bytes]] = {}
+        self._resp_cond = threading.Condition()
+        self._ptz_timer = None
         self._buf = bytearray()
         self._seen = collections.deque(maxlen=256)
         self._listeners = []
         self._decoded_window = collections.deque(maxlen=100)
+        self.recorder: HEVESegmentRecorder | None = None
+        self.webdav: WebDAVClient | None = None
+        self.webdav_options: dict = {}
         self.jpeg = None
+        self.settings: dict = {
+            "sensitivity": 75,
+            "sensitivity_level": "高",
+            "motion_detect": True,
+            "speaker_alarm": False,
+            "alarm_channel": 0,
+            "volume": 100,
+            "volume_max": 100,
+            "alarm_sound": 1,
+            "night_vision": "黑白夜视",
+            "night_vision_code": 3,
+            "person_detect": False,
+            "motion_tracking": False,
+            "link_tracking": False,
+            "talk_active": False,
+            "playback": False,
+            "alarm_interval": 0,
+            "last_alarm_at": 0.0,
+        }
         self.status = {
             "online": False,
             "login": None,
@@ -107,7 +187,14 @@ class CameraHub:
             "fps": 0.0,
             "last_pts": 0,
             "last_ptz": None,
+            "ptz_active": None,
             "errors": 0,
+            "backup_enabled": False,
+            "backup_segments": 0,
+            "backup_last_upload": None,
+            "backup_error": None,
+            "playback": False,
+            "alarm_interval": 0,
         }
 
     def start(self):
@@ -115,6 +202,10 @@ class CameraHub:
 
     def stop(self):
         self._stop.set()
+        if self._ptz_timer:
+            self._ptz_timer.cancel()
+        if self.recorder:
+            self.recorder.stop()
         if self._sock:
             try:
                 self._sock.sendto(F1_F0, self._peer)
@@ -126,11 +217,177 @@ class CameraHub:
         self._listeners.append(cb)
 
     def _notify(self):
+        self.status["playback"] = bool(self.settings.get("playback"))
+        self.status["alarm_interval"] = int(self.settings.get("alarm_interval") or 0)
         for cb in self._listeners:
             try:
                 self.hass.loop.call_soon_threadsafe(cb)
             except RuntimeError:
                 pass
+
+    # ---- Device settings & playback (delegated to controls.py) ----
+
+    def refresh_settings(self):
+        result = controls.refresh_settings(self)
+        self._notify()
+        return result
+
+    def set_sensitivity(self, level: str):
+        sens = controls.SENSITIVITY_LEVELS.get(str(level))
+        if sens is None:
+            raise ValueError(f"未知侦测灵敏度: {level}")
+        result = controls.set_motion(self, sens)
+        self._notify()
+        return result
+
+    def set_motion_detect(self, enabled: bool):
+        sens = self.settings.get("sensitivity") or 0 if enabled else 0
+        if enabled and sens <= 0:
+            sens = controls.SENSITIVITY_LEVELS["中"]
+        result = controls.set_motion(self, sens)
+        self._notify()
+        return result
+
+    def set_speaker_alarm(self, enabled: bool):
+        result = controls.set_speaker_alarm(self, enabled)
+        self._notify()
+        return result
+
+    def set_night_vision(self, mode: str):
+        result = controls.set_night_vision(self, mode)
+        self._notify()
+        return result
+
+    def set_person_detect(self, enabled: bool):
+        result = controls.set_person_detect(self, enabled)
+        self._notify()
+        return result
+
+    def set_motion_tracking(self, enabled: bool):
+        result = controls.set_motion_tracking(self, enabled)
+        self._notify()
+        return result
+
+    def set_link_tracking(self, enabled: bool):
+        result = controls.set_link_tracking(self, enabled)
+        self._notify()
+        return result
+
+    def set_volume(self, volume: int):
+        result = controls.set_volume(self, volume)
+        self._notify()
+        return result
+
+    def set_alarm_sound(self, index: int):
+        result = controls.set_alarm_sound(self, index)
+        self._notify()
+        return result
+
+    def set_talk(self, enabled: bool):
+        result = controls.set_talk(self, enabled)
+        self._notify()
+        return result
+
+    def set_video_flip(self, enabled: bool):
+        result = controls.set_video_flip(self, enabled)
+        self._notify()
+        return result
+
+    def set_alarm_interval(self, seconds: int):
+        """HA-side notification cooldown (device has no interval IOCTRL)."""
+        secs = max(0, min(3600, int(seconds)))
+        self.settings["alarm_interval"] = secs
+        self.settings["last_alarm_at"] = 0.0
+        self._notify()
+        return self.settings
+
+    def allow_alarm_now(self) -> bool:
+        interval = int(self.settings.get("alarm_interval") or 0)
+        if interval <= 0:
+            return True
+        now = time.time()
+        if now - float(self.settings.get("last_alarm_at") or 0) < interval:
+            return False
+        self.settings["last_alarm_at"] = now
+        return True
+
+    def playback_days(self, year: int, month: int):
+        days = controls.get_month_flag(self, year, month)
+        self.settings["playback_days"] = days
+        self._notify()
+        return days
+
+    def playback_events(self, year: int, month: int, day: int, channel: int = 0):
+        events = controls.get_playback_events(self, year, month, day, channel)
+        self.settings["playback_events"] = events
+        self._notify()
+        return events
+
+    def playback_start(self, event: dict | None = None):
+        result = controls.playback_control(self, "start", event)
+        self._notify()
+        return result
+
+    def playback_stop(self):
+        result = controls.playback_control(self, "stop")
+        self._notify()
+        return result
+
+    def configure_backup(self, options: dict, enable: bool = False):
+        """Create/reconfigure the WebDAV recorder (credentials stay local)."""
+        if self.recorder:
+            self.recorder.stop()
+            self.recorder = None
+        self.webdav_options = dict(options or {})
+        url = self.webdav_options.get("webdav_url", "")
+        user = self.webdav_options.get("webdav_user", "")
+        pwd = self.webdav_options.get("webdav_password", "")
+        if not (url and user and pwd):
+            self.webdav = None
+            self.status["backup_enabled"] = False
+            self._notify()
+            return False
+        self.webdav = WebDAVClient(
+            url,
+            user,
+            pwd,
+            verify_ssl=bool(self.webdav_options.get("verify_ssl", False)),
+        )
+        folder = str(self.webdav_options.get("webdav_folder") or DEFAULT_WEBDAV_FOLDER)
+        self.recorder = HEVESegmentRecorder(
+            self.webdav,
+            work_dir=self.hass.config.path("tmp_backups", "qianniao_cam"),
+            remote_dir=folder,
+            segment_seconds=int(self.webdav_options.get("segment_seconds", 30)),
+            retention_days=int(self.webdav_options.get("retention_days", 7)),
+        )
+        if enable:
+            self.recorder.set_enabled(True)
+        self.status["backup_enabled"] = enable
+        self._notify()
+        return True
+
+    def set_backup_enabled(self, enabled: bool):
+        if enabled and self.recorder is None:
+            if not self.configure_backup(self.webdav_options, False):
+                raise HomeAssistantError("请先在集成选项里配置 WebDAV 地址、账号和密码")
+        if self.recorder:
+            self.recorder.set_enabled(enabled)
+        self.status["backup_enabled"] = enabled
+        self._notify()
+
+    def backup_now(self):
+        if self.recorder is None:
+            raise HomeAssistantError("WebDAV 备份未配置")
+        self.recorder.flush()
+
+    def _sync_backup_status(self):
+        if self.recorder:
+            st = self.recorder.status
+            self.status["backup_enabled"] = st["enabled"]
+            self.status["backup_segments"] = st["segments"]
+            self.status["backup_last_upload"] = st["last_upload"]
+            self.status["backup_error"] = st["last_error"]
 
     def _run(self):
         while not self._stop.is_set():
@@ -177,9 +434,26 @@ class CameraHub:
                 self._sock.sendto(data, self._peer)
 
     def _cmd(self, cid: int, payload: bytes = b""):
-        body = bytes([0xD1, 0]) + struct.pack(">H", self._tx & 0xFFFF) + _command_frame(cid, payload)
-        self._tx += 1
+        with self._tx_lock:
+            tx = self._tx & 0xFFFF
+            self._tx += 1
+        body = bytes([0xD1, 0]) + struct.pack(">H", tx) + _command_frame(cid, payload)
         self._send(F1_D0 + struct.pack(">H", len(body)) + body)
+
+    def ioctrl(self, cid: int, payload: bytes = b"", resp_cid: int | None = None, timeout: float = 1.5):
+        """Send an IOCTRL command and wait for its response payload."""
+        resp_id = cid + 1 if resp_cid is None else resp_cid
+        with self._resp_cond:
+            self._pending.pop(resp_id, None)
+        self._cmd(cid, payload)
+        end = time.monotonic() + max(0.05, timeout)
+        with self._resp_cond:
+            while time.monotonic() < end:
+                items = self._pending.get(resp_id)
+                if items:
+                    return items[0]
+                self._resp_cond.wait(max(0.01, end - time.monotonic()))
+        return None
 
     def _keepalive(self):
         while not self._stop.is_set() and self._sock:
@@ -203,6 +477,12 @@ class CameraHub:
             raise RuntimeError("PPCS 登录被拒绝 (ret=%s)" % self.status["login"])
         self.status["online"] = True
         self._cmd(0x0001, struct.pack("<III", 1, 2, 0) + bytes(8))
+
+        def _delayed_refresh():
+            time.sleep(1.5)
+            controls.refresh_settings(self)
+
+        threading.Thread(target=_delayed_refresh, daemon=True).start()
         _LOGGER.info("千鸟物联 LAN 直连已建立: %s", self.host)
 
         ctx = av.codec.CodecContext.create("hevc", "r")
@@ -213,17 +493,36 @@ class CameraHub:
                 continue
             self._handle(d, ctx=ctx)
 
-    def ptz(self, direction: str, duration: float = 0.6):
+    def ptz_start(self, direction: str):
+        """Start continuous PTZ movement without blocking the video loop."""
         name = str(direction).lower().replace("_", "-")
         if name not in DIRECTIONS:
             raise ValueError("未知云台方向: %s" % direction)
         code = DIRECTIONS[name]
         self._cmd(0x1001, struct.pack("<BBBBBBBB", code, 0x08, 0, 0, 0, 0, 0, 0))
         self.status["last_ptz"] = {"direction": name, "at": time.time()}
-        if code != 0 and duration > 0:
-            time.sleep(min(max(duration, 0.05), 5.0))
-            self._cmd(0x1001, struct.pack("<BBBBBBBB", 0, 0x08, 0, 0, 0, 0, 0, 0))
+        self.status["ptz_active"] = None if code == 0 else name
+        self._notify()
         return self.status["last_ptz"]
+
+    def ptz_stop(self):
+        self._cmd(0x1001, struct.pack("<BBBBBBBB", 0, 0x08, 0, 0, 0, 0, 0, 0))
+        self.status["ptz_active"] = None
+        self._notify()
+
+    def ptz(self, direction: str, duration: float = 0.6):
+        """Move for `duration` seconds; returns immediately (auto-stop timer)."""
+        if self._ptz_timer:
+            self._ptz_timer.cancel()
+            self._ptz_timer = None
+        result = self.ptz_start(direction)
+        if result["direction"] != "stop" and duration > 0:
+            self._ptz_timer = threading.Timer(
+                min(max(float(duration), 0.05), 10.0), self.ptz_stop
+            )
+            self._ptz_timer.daemon = True
+            self._ptz_timer.start()
+        return result
 
     def _ack(self, d: bytes):
         if len(d) < 8:
@@ -247,6 +546,9 @@ class CameraHub:
             cp = p[24:24 + plen]
             if cid == 0x0010 and len(cp) >= 4:
                 self.status["login"] = struct.unpack_from("<I", cp, 0)[0]
+            with self._resp_cond:
+                self._pending.setdefault(cid, []).append(cp)
+                self._resp_cond.notify_all()
             return
         if ch == 2 and not login_only and ctx is not None:
             self._feed_stream(p, ctx)
@@ -285,6 +587,9 @@ class CameraHub:
             self._seen.append(key)
             self.status["frames"] += 1
             self.status["last_pts"] = pts
+            if self.recorder is not None:
+                self.recorder.feed(payload)
+                self._sync_backup_status()
             try:
                 for pkt in ctx.parse(payload):
                     for frame in ctx.decode(pkt):
@@ -292,7 +597,6 @@ class CameraHub:
                         if img.width > 1280:
                             ratio = 1280 / img.width
                             img = img.resize((1280, int(img.height * ratio)), Image.Resampling.BILINEAR)
-                        import io
                         out = io.BytesIO()
                         img.save(out, format="JPEG", quality=82)
                         self.jpeg = out.getvalue()
@@ -309,7 +613,15 @@ class CameraHub:
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Import local YAML credentials into a UI config entry (setup wizard)."""
+    """Register the PTZ panel card and import local YAML credentials."""
+    global _CARD_REGISTERED
+    if not _CARD_REGISTERED and hasattr(hass, "http") and hass.http:
+        card_file = os.path.join(os.path.dirname(__file__), "www", "qianniao_ptz_card.js")
+        if os.path.isfile(card_file):
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(CARD_PATH, card_file, False)]
+            )
+            _CARD_REGISTERED = True
     opts = config.get(DOMAIN)
     if opts:
         hass.async_create_task(
@@ -330,6 +642,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hub = CameraHub(hass, str(host), str(password), str(data.get("did", "")))
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
     hass.data[DOMAIN]["hub"] = hub
+    if data.get("webdav_url"):
+        hub.configure_backup(data, enable=bool(data.get("backup_enabled", False)))
     hub.start()
 
     device_registry = dr.async_get(hass)
@@ -343,12 +657,93 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     async def handle_ptz(call):
-        direction = call.data.get("direction", "stop")
         duration = float(call.data.get("duration", 0.6))
-        await hass.async_add_executor_job(hub.ptz, direction, duration)
+        await hass.async_add_executor_job(hub.ptz, call.data.get("direction", "stop"), duration)
 
-    if not hass.services.has_service(DOMAIN, "ptz"):
-        hass.services.async_register(DOMAIN, "ptz", handle_ptz)
+    async def handle_ptz_start(call):
+        await hass.async_add_executor_job(hub.ptz_start, call.data.get("direction", "stop"))
+
+    async def handle_ptz_stop(call):
+        await hass.async_add_executor_job(hub.ptz_stop)
+
+    async def handle_backup_now(call):
+        await hass.async_add_executor_job(hub.backup_now)
+
+    async def handle_refresh_settings(call):
+        await hass.async_add_executor_job(hub.refresh_settings)
+
+    async def handle_set_settings(call):
+        key = str(call.data.get("key", ""))
+        value = call.data.get("value")
+        mapping = {
+            "sensitivity": "set_sensitivity",
+            "motion_detect": "set_motion_detect",
+            "speaker_alarm": "set_speaker_alarm",
+            "night_vision": "set_night_vision",
+            "person_detect": "set_person_detect",
+            "motion_tracking": "set_motion_tracking",
+            "link_tracking": "set_link_tracking",
+            "volume": "set_volume",
+            "alarm_sound": "set_alarm_sound",
+            "talk": "set_talk",
+            "video_flip": "set_video_flip",
+            "alarm_interval": "set_alarm_interval",
+        }
+        method = mapping.get(key)
+        if not method:
+            raise HomeAssistantError(f"未知设置项: {key}")
+        await hass.async_add_executor_job(getattr(hub, method), value)
+
+    async def handle_playback_days(call):
+        now = dt.datetime.now()
+        days = await hass.async_add_executor_job(
+            hub.playback_days,
+            int(call.data.get("year", now.year)),
+            int(call.data.get("month", now.month)),
+        )
+        return {"days": days}
+
+    async def handle_playback_events(call):
+        now = dt.datetime.now()
+        events = await hass.async_add_executor_job(
+            hub.playback_events,
+            int(call.data.get("year", now.year)),
+            int(call.data.get("month", now.month)),
+            int(call.data.get("day", now.day)),
+            int(call.data.get("channel", 0)),
+        )
+        return {"events": events}
+
+    async def handle_playback_start(call):
+        await hass.async_add_executor_job(hub.playback_start, dict(call.data.get("event") or {}))
+
+    async def handle_playback_stop(call):
+        await hass.async_add_executor_job(hub.playback_stop)
+
+    async def handle_playback_today(call):
+        now = dt.datetime.now()
+        days = await hass.async_add_executor_job(hub.playback_days, now.year, now.month)
+        if now.day in days:
+            await hass.async_add_executor_job(
+                hub.playback_events, now.year, now.month, now.day
+            )
+        return {"days": days}
+
+    for name, handler, schema in (
+        ("ptz", handle_ptz, vol.Schema({vol.Required("direction"): str, vol.Optional("duration", default=0.6): vol.Coerce(float)})),
+        ("ptz_start", handle_ptz_start, vol.Schema({vol.Required("direction"): str})),
+        ("ptz_stop", handle_ptz_stop, vol.Schema({})),
+        ("backup_now", handle_backup_now, vol.Schema({})),
+        ("refresh_settings", handle_refresh_settings, vol.Schema({})),
+        ("set_settings", handle_set_settings, vol.Schema({vol.Required("key"): str, vol.Required("value"): vol.Any(str, int, bool)})),
+        ("playback_days", handle_playback_days, vol.Schema({vol.Optional("year"): int, vol.Optional("month"): int})),
+        ("playback_events", handle_playback_events, vol.Schema({vol.Optional("year"): int, vol.Optional("month"): int, vol.Optional("day"): int, vol.Optional("channel", default=0): int})),
+        ("playback_start", handle_playback_start, vol.Schema({vol.Optional("event"): dict})),
+        ("playback_stop", handle_playback_stop, vol.Schema({})),
+        ("playback_today", handle_playback_today, vol.Schema({})),
+    ):
+        if not hass.services.has_service(DOMAIN, name):
+            hass.services.async_register(DOMAIN, name, handler, schema=schema)
     await hass.config_entries.async_forward_entry_setups(entry, list(PLATFORMS))
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
@@ -364,4 +759,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hub = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         if hub:
             hub.stop()
+        if hass.data.get(DOMAIN, {}).get("hub") is hub:
+            hass.data[DOMAIN].pop("hub", None)
     return unloaded

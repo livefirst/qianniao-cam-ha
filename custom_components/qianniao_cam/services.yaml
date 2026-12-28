@@ -1,32 +1,128 @@
 ptz:
-  name: 云台控制
-  description: 控制千鸟物联摄像头云台转动
+  name: 云台转动（指定时长）
+  description: 按方向转动指定秒数，不阻塞视频画面。
   fields:
     direction:
-      name: 方向
-      description: up/down/left/right/stop 或组合方向 up-left 等
       required: true
-      example: left
       selector:
         select:
-          options:
-            - up
-            - down
-            - left
-            - right
-            - up-left
-            - up-right
-            - down-left
-            - down-right
-            - stop
+          options: [stop, up, down, left, right, up-left, up-right, down-left, down-right]
     duration:
-      name: 持续时间(秒)
-      description: 转动持续时间，结束后自动停止；stop 时忽略
       required: false
       default: 0.6
       selector:
         number:
-          min: 0.05
-          max: 5
+          min: 0
+          max: 10
           step: 0.1
           unit_of_measurement: s
+
+ptz_start:
+  name: 云台持续转动开始
+  description: 按住方向键时调用，开始连续转动；配合 ptz_stop 使用。
+  fields:
+    direction:
+      required: true
+      selector:
+        select:
+          options: [stop, up, down, left, right, up-left, up-right, down-left, down-right]
+
+ptz_stop:
+  name: 云台转动停止
+  description: 停止云台转动。
+
+backup_now:
+  name: 立即上传当前备份片段
+  description: 结束当前 HEVC 片段并封装 MP4 上传 WebDAV。
+
+refresh_settings:
+  name: 刷新设备设置
+  description: 从摄像头重新读取侦测、灵敏度、夜视、音量、报警音等设置。
+
+set_settings:
+  name: 设置设备参数
+  description: 设置千鸟摄像头参数。key 可为 sensitivity / motion_detect / speaker_alarm / night_vision / person_detect / motion_tracking / link_tracking / volume / alarm_sound / talk / video_flip / alarm_interval。
+  fields:
+    key:
+      required: true
+      selector:
+        select:
+          options:
+            - sensitivity
+            - motion_detect
+            - speaker_alarm
+            - night_vision
+            - person_detect
+            - motion_tracking
+            - link_tracking
+            - volume
+            - alarm_sound
+            - talk
+            - video_flip
+            - alarm_interval
+    value:
+      required: true
+      description: 对应参数值（如 sensitivity 为 高/中/低/关闭，night_vision 为 智能夜视/全彩夜视/黑白夜视/关闭）
+
+playback_days:
+  name: 查询有录像的日期
+  description: 查询指定年月 TF 卡中存在录像的日期列表。
+  fields:
+    year:
+      required: false
+      selector:
+        number:
+          min: 2020
+          max: 2100
+    month:
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 12
+
+playback_events:
+  name: 查询某日回放事件
+  description: 查询指定日期的 TF 卡录像事件列表。
+  fields:
+    year:
+      required: false
+      selector:
+        number:
+          min: 2020
+          max: 2100
+    month:
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 12
+    day:
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 31
+    channel:
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 3
+
+playback_start:
+  name: 开始回放
+  description: 开始播放 TF 卡录像（画面切换到回放，调用 playback_stop 恢复直播）。
+  fields:
+    event:
+      required: false
+      description: playback_events 返回的单条事件字典（含 start 时间戳）
+
+playback_stop:
+  name: 停止回放并恢复直播
+  description: 停止回放并恢复实时画面。
+
+playback_today:
+  name: 查询今日回放
+  description: 查询当月有录像的日期及今日回放事件列表。

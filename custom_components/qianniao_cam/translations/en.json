@@ -1,29 +1,97 @@
 {
   "config": {
     "step": {
-      "user": {
-        "title": "设置千鸟物联摄像头",
-        "description": "填写摄像头局域网 IP、DID 与设备密码。这些凭据仅保存在本地 Home Assistant 配置中。",
+      "intro": {
+        "title": "QianNiao Camera Setup Wizard",
+        "description": "This wizard helps you obtain the IP, DID and device password and connect the camera to Home Assistant.\n\n1. IP: check the device info page in the QianNiao app, or look for model MC6321 / vendor Dayun Links in your router DHCP client list. You can also pick 'Auto scan' next, which broadcasts UDP 32108 on the LAN to find it.\n2. DID: the 20-character device ID (usually starting with CFMS-). Auto scan fills it in; it is also shown in the app device info or QR label.\n3. Device password: this is the device pairing password, NOT your app account password. It can be found in the app device info/share page or migrated from an existing local HA config. If forgotten, re-pair in the app to get a new password without factory resetting the camera.\n4. WebDAV backup (optional): configure now or later via Integration -> Configure for real-time MP4 clip backup.\n\nAll credentials are stored locally in Home Assistant only and never committed to any repository.",
         "data": {
-          "host": "摄像头 IP 地址",
-          "did": "设备 DID（可选，仅用于识别）",
-          "password": "设备密码"
+          "action": "Setup method"
+        }
+      },
+      "discover": {
+        "title": "Scan LAN for Cameras",
+        "description": "Found {count} QianNiao device(s). Choose one and enter its device pairing password; the wizard verifies login immediately.",
+        "data": {
+          "device": "Camera (IP and DID)",
+          "password": "Device pairing password",
+          "configure_webdav": "Also configure WebDAV real-time backup",
+          "retry": "Scan again"
+        }
+      },
+      "manual": {
+        "title": "Enter Device Details",
+        "description": "IP from router DHCP list or app device info; DID is the 20-character device ID (leave blank to auto-read during login check); password is the device pairing password.",
+        "data": {
+          "host": "Camera IP address",
+          "did": "Device DID (optional, auto-read)",
+          "password": "Device pairing password",
+          "configure_webdav": "Also configure WebDAV real-time backup"
+        }
+      },
+      "webdav_setup": {
+        "title": "Configure WebDAV Real-time Backup",
+        "description": "Video is saved as short MP4 clips in date folders on WebDAV. Use the 'WebDAV real-time backup' switch on the device page to toggle it at any time.",
+        "data": {
+          "webdav_url": "WebDAV URL",
+          "webdav_user": "Username",
+          "webdav_password": "Password",
+          "webdav_folder": "Remote folder",
+          "segment_seconds": "Clip length (seconds)",
+          "retention_days": "Remote retention (days)",
+          "verify_ssl": "Verify SSL certificate",
+          "backup_enabled": "Enable real-time backup"
         }
       }
     },
+    "error": {
+      "no_devices": "No camera found. Make sure the camera is powered on and on the same LAN as HA, then scan again or enter details manually.",
+      "invalid_auth": "Device password rejected. Use the QianNiao app device pairing password, not the app login password.",
+      "webdav_error": "Cannot reach WebDAV. Check URL, credentials and SSL setting."
+    },
     "abort": {
-      "already_configured": "该摄像头已配置"
+      "already_configured": "This camera is already configured. Use the integration Configure button to edit settings or enable WebDAV backup."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "修改摄像头设置",
+        "title": "QianNiao Camera Settings",
+        "description": "Change camera IP, DID or pairing password, or proceed to WebDAV backup settings.",
         "data": {
-          "host": "摄像头 IP 地址",
-          "did": "设备 DID（可选）",
-          "password": "设备密码"
+          "host": "Camera IP address",
+          "did": "Device DID",
+          "password": "Device pairing password",
+          "edit_webdav": "Edit WebDAV real-time backup settings"
         }
+      },
+      "webdav": {
+        "title": "WebDAV Real-time Backup Settings",
+        "description": "Short MP4 clips are uploaded continuously; you can also toggle the backup switch on the device page.",
+        "data": {
+          "webdav_url": "WebDAV URL",
+          "webdav_user": "Username",
+          "webdav_password": "Password",
+          "webdav_folder": "Remote folder",
+          "segment_seconds": "Clip length (seconds)",
+          "retention_days": "Remote retention (days)",
+          "verify_ssl": "Verify SSL certificate",
+          "backup_enabled": "Enable backup after saving"
+        }
+      }
+    },
+    "error": {
+      "webdav_error": "Cannot reach WebDAV. Check URL, credentials and SSL setting."
+    }
+  },
+  "entity": {
+    "switch": {
+      "webdav_backup": {
+        "name": "WebDAV real-time backup"
+      }
+    },
+    "button": {
+      "backup_now": {
+        "name": "Upload current clip now"
       }
     }
   }
