@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "设置千鸟物联摄像头",
+        "description": "填写摄像头局域网 IP、DID 与设备密码。这些凭据仅保存在本地 Home Assistant 配置中。",
+        "data": {
+          "host": "摄像头 IP 地址",
+          "did": "设备 DID（可选，仅用于识别）",
+          "password": "设备密码"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "该摄像头已配置"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "修改摄像头设置",
+        "data": {
+          "host": "摄像头 IP 地址",
+          "did": "设备 DID（可选）",
+          "password": "设备密码"
+        }
+      }
+    }
+  }
+}
