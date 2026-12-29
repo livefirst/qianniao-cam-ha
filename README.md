@@ -9,6 +9,7 @@
 - **实时画面**：原生 HEVC 双镜头合成画面，PyAV 解码输出 JPEG；支持边看边转，不中断视频流
 - **按住持续云台**：8 方向 + 停止；专用面板 `qianniao-ptz-card` 同屏显示画面和方向盘，按住调用 `ptz_start` / 松开调用 `ptz_stop`
 - **WebDAV 实时备份**：原始 HEVC 包无重编码封装为短 MP4 上传，支持运行时开关、立即上传、保留天数与自签名证书选项
+- **连续回放与拖动时间轴**：面板内置 `qianniao-backup-player`，按日期列出 WebDAV 片段，支持拖动滑块定位任意时刻、跨片段连续播放、倍速与 HTTP Range 拖动缓冲；浏览器不支持 HEVC 时可勾选 H.264 兼容转码。回放接口由 HA 认证，凭据不进入前端
 - **原 App 控制项**：
   - 移动侦测开关、侦测灵敏度（高 / 中 / 低 / 关闭）
   - 联动扬声器报警开关
@@ -38,6 +39,12 @@
 
 ```yaml
 type: custom:qianniao-ptz-card
+```
+
+也可单独添加连续回放卡片（支持切换千鸟 / 门锁两路备份）：
+
+```yaml
+type: custom:qianniao-backup-player
 ```
 
 ## 主要服务
