@@ -28,6 +28,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
 
 from . import controls
+from .backup_playback import BackupPlayback, register_playback_views
 from .webdav_backup import HEVESegmentRecorder, WebDAVClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -364,6 +365,14 @@ class CameraHub:
             segment_seconds=int(self.webdav_options.get("segment_seconds", 30)),
             retention_days=int(self.webdav_options.get("retention_days", 7)),
         )
+        playback = self.hass.data.get(DOMAIN, {}).get("playback")
+        if playback:
+            playback.client = self.webdav
+            playback.remote_dir = folder
+            playback.default_duration = self.recorder.segment_seconds
+            with playback._lock:
+                playback._days_cache = (0.0, [])
+                playback._timeline_cache.clear()
         if enable:
             self.recorder.set_enabled(True)
         self.status["backup_enabled"] = enable
@@ -683,6 +692,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hub = CameraHub(hass, str(host), str(password), str(data.get("did", "")))
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = hub
     hass.data[DOMAIN]["hub"] = hub
+    if "playback" not in hass.data[DOMAIN]:
+        playback = BackupPlayback(
+            hass,
+            None,
+            str(data.get("webdav_folder") or DEFAULT_WEBDAV_FOLDER),
+            cache_name="qianniao_playback",
+            default_duration=float(data.get("segment_seconds", 30)),
+            transcode_hevc=True,
+        )
+        hass.data[DOMAIN]["playback"] = playback
+        register_playback_views(hass, playback, DOMAIN)
     if data.get("webdav_url"):
         hub.configure_backup(data, enable=bool(data.get("backup_enabled", False)))
     hub.start()
