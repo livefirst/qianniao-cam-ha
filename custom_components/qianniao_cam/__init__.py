@@ -144,6 +144,8 @@ class CameraHub:
         self.password = password
         self.did = did
         self._stop = threading.Event()
+        self._ka_stop = threading.Event()
+        self._last_live_retry = 0.0
         self._sock = None
         self._peer = None
         self._tx = 0
@@ -186,6 +188,7 @@ class CameraHub:
             "decoded": 0,
             "fps": 0.0,
             "last_pts": 0,
+            "last_frame_at": 0,
             "last_ptz": None,
             "ptz_active": None,
             "errors": 0,
@@ -462,42 +465,73 @@ class CameraHub:
         return None
 
     def _keepalive(self):
-        while not self._stop.is_set() and self._sock:
+        while not self._stop.is_set() and not self._ka_stop.is_set() and self._sock:
             self._send(F1_E0)
             self._stop.wait(0.45)
 
     def _session(self):
+        old = self._sock
+        self._sock = None
+        self._ka_stop.set()
+        if old:
+            try:
+                old.close()
+            except OSError:
+                pass
         did = self._open_socket()
         self.status["login"] = None
+        self.status["last_frame_at"] = time.time()
+        self._last_live_retry = 0.0
+        self._ka_stop = threading.Event()
+        ka_stop = self._ka_stop
         threading.Thread(target=self._keepalive, daemon=True).start()
-        time.sleep(0.35)
-        self._cmd(0x0010, _login_payload(self.password))
-        deadline = time.time() + 3
-        while time.time() < deadline and self.status["login"] is None:
-            try:
-                d, _ = self._sock.recvfrom(65536)
-            except socket.timeout:
-                continue
-            self._handle(d, login_only=True)
-        if self.status["login"] != 0:
-            raise RuntimeError("PPCS 登录被拒绝 (ret=%s)" % self.status["login"])
-        self.status["online"] = True
-        self._cmd(0x0001, struct.pack("<III", 1, 2, 0) + bytes(8))
+        try:
+            time.sleep(0.35)
+            self._cmd(0x0010, _login_payload(self.password))
+            deadline = time.time() + 3
+            while time.time() < deadline and self.status["login"] is None:
+                try:
+                    d, _ = self._sock.recvfrom(65536)
+                except socket.timeout:
+                    continue
+                self._handle(d, login_only=True)
+            if self.status["login"] != 0:
+                raise RuntimeError("PPCS 登录被拒绝 (ret=%s)" % self.status["login"])
+            self.status["online"] = True
+            self._cmd(0x0001, struct.pack("<III", 1, 2, 0) + bytes(8))
 
-        def _delayed_refresh():
-            time.sleep(1.5)
-            controls.refresh_settings(self)
+            def _delayed_refresh():
+                time.sleep(1.5)
+                controls.refresh_settings(self)
 
-        threading.Thread(target=_delayed_refresh, daemon=True).start()
-        _LOGGER.info("千鸟物联 LAN 直连已建立: %s", self.host)
+            threading.Thread(target=_delayed_refresh, daemon=True).start()
+            _LOGGER.info("千鸟物联 LAN 直连已建立: %s", self.host)
 
-        ctx = av.codec.CodecContext.create("hevc", "r")
-        while not self._stop.is_set():
-            try:
-                d, _ = self._sock.recvfrom(65536)
-            except socket.timeout:
-                continue
-            self._handle(d, ctx=ctx)
+            ctx = av.codec.CodecContext.create("hevc", "r")
+            while not self._stop.is_set() and not ka_stop.is_set():
+                try:
+                    d, _ = self._sock.recvfrom(65536)
+                except socket.timeout:
+                    idle = time.time() - float(self.status.get("last_frame_at") or 0)
+                    if idle > 15:
+                        now = time.time()
+                        if now - self._last_live_retry > 10:
+                            self._last_live_retry = now
+                            self._cmd(0x0001, struct.pack("<III", 1, 2, 0) + bytes(8))
+                            _LOGGER.debug("千鸟视频流无新帧 %.1fs，重新请求直播", idle)
+                    if idle > 35:
+                        raise RuntimeError("视频流持续无新帧，重连 PPCS 会话")
+                    continue
+                self._handle(d, ctx=ctx)
+        finally:
+            ka_stop.set()
+            sock = self._sock
+            self._sock = None
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def ptz_start(self, direction: str):
         """Start continuous PTZ movement without blocking the video loop."""
@@ -592,6 +626,7 @@ class CameraHub:
                 continue
             self._seen.append(key)
             self.status["frames"] += 1
+            self.status["last_frame_at"] = time.time()
             self.status["last_pts"] = pts
             if self.recorder is not None:
                 self.recorder.feed(payload)
