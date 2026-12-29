@@ -442,6 +442,12 @@ class CameraHub:
 
     def ioctrl(self, cid: int, payload: bytes = b"", resp_cid: int | None = None, timeout: float = 1.5):
         """Send an IOCTRL command and wait for its response payload."""
+        # Tolerate a numeric response CID passed as the second positional argument.
+        if isinstance(payload, int):
+            resp_cid = payload if resp_cid is None else resp_cid
+            payload = b""
+        elif not isinstance(payload, (bytes, bytearray, memoryview)):
+            raise TypeError("IOCTRL payload 必须是 bytes")
         resp_id = cid + 1 if resp_cid is None else resp_cid
         with self._resp_cond:
             self._pending.pop(resp_id, None)

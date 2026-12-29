@@ -145,8 +145,13 @@ def set_motion(hub, sensitivity: int, speaker_alarm: bool | None = None) -> dict
     """
     sens = max(0, min(100, int(sensitivity)))
     if speaker_alarm is None:
-        current = hub.ioctrl(IOCTRL["GET_MOTION"], 807, timeout=0.8)
-        cur_channel = _u32(current, 0, MOTION_CHANNEL_PLAIN)
+        current = hub.ioctrl(IOCTRL["GET_MOTION"], b"", resp_cid=807, timeout=0.8)
+        if current is not None:
+            cur_channel = _u32(current, 0, MOTION_CHANNEL_PLAIN)
+        elif "alarm_channel" in hub.settings:
+            cur_channel = int(hub.settings["alarm_channel"])
+        else:
+            cur_channel = MOTION_CHANNEL_ALARM if hub.settings.get("speaker_alarm") else MOTION_CHANNEL_PLAIN
         channel = MOTION_CHANNEL_ALARM if cur_channel == MOTION_CHANNEL_ALARM else MOTION_CHANNEL_PLAIN
     else:
         channel = MOTION_CHANNEL_ALARM if speaker_alarm else MOTION_CHANNEL_PLAIN
