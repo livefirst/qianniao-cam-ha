@@ -11,6 +11,7 @@ import datetime as dt
 import io
 import logging
 import os
+import queue
 import socket
 import struct
 import threading
@@ -156,6 +157,8 @@ class CameraHub:
         self._resp_cond = threading.Condition()
         self._ptz_timer = None
         self._buf = bytearray()
+        self._q: queue.Queue = queue.Queue(maxsize=60)
+        self._dec_thread = None
         self._seen = collections.deque(maxlen=256)
         self._listeners = []
         self._decoded_window = collections.deque(maxlen=100)
@@ -410,12 +413,21 @@ class CameraHub:
                 _LOGGER.warning("千鸟物联 LAN 会话中断: %s", ex)
             self.status["online"] = False
             self._buf = bytearray()
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
             self._stop.wait(2)
 
     def _open_socket(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
+        except OSError:
+            pass
         s.bind(("0.0.0.0", 0))
         s.settimeout(0.25)
         deadline = time.time() + 6
@@ -517,6 +529,18 @@ class CameraHub:
             _LOGGER.info("千鸟物联 LAN 直连已建立: %s", self.host)
 
             ctx = av.codec.CodecContext.create("hevc", "r")
+
+            def _decoder():
+                while not self._stop.is_set() and not ka_stop.is_set():
+                    try:
+                        p = self._q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    self._feed_stream(p, ctx)
+
+            self._dec_thread = threading.Thread(target=_decoder, name="qianniao_decode", daemon=True)
+            self._dec_thread.start()
+
             while not self._stop.is_set() and not ka_stop.is_set():
                 try:
                     d, _ = self._sock.recvfrom(65536)
@@ -600,7 +624,17 @@ class CameraHub:
                 self._resp_cond.notify_all()
             return
         if ch == 2 and not login_only and ctx is not None:
-            self._feed_stream(p, ctx)
+            try:
+                self._q.put_nowait(p)
+            except queue.Full:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._q.put_nowait(p)
+                except queue.Full:
+                    pass
 
     def _feed_stream(self, chunk: bytes, ctx):
         buf = self._buf
