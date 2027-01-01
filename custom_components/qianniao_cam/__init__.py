@@ -11,6 +11,7 @@ import datetime as dt
 import io
 import logging
 import os
+import subprocess
 import queue
 import socket
 import struct
@@ -157,7 +158,7 @@ class CameraHub:
         self._resp_cond = threading.Condition()
         self._ptz_timer = None
         self._buf = bytearray()
-        self._q: queue.Queue = queue.Queue(maxsize=60)
+        self._q: queue.Queue = queue.Queue(maxsize=200)
         self._dec_thread = None
         self._seen = collections.deque(maxlen=256)
         self._listeners = []
@@ -189,6 +190,10 @@ class CameraHub:
             "online": False,
             "login": None,
             "frames": 0,
+            "q_drops": 0,
+            "q_size": 0,
+            "last_frame_ms": 0,
+            "src_res": None,
             "decoded": 0,
             "fps": 0.0,
             "last_pts": 0,
@@ -528,7 +533,15 @@ class CameraHub:
             threading.Thread(target=_delayed_refresh, daemon=True).start()
             _LOGGER.info("千鸟物联 LAN 直连已建立: %s", self.host)
 
-            ctx = av.codec.CodecContext.create("hevc", "r")
+            self._ff = subprocess.Popen(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "4",
+                 "-f", "hevc", "-i", "pipe:0",
+                 "-vf", "fps=10,scale=1280:-2", "-q:v", "5",
+                 "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+            threading.Thread(target=self._ff_reader, args=(self._ff,),
+                             name="qianniao_ffreader", daemon=True).start()
 
             def _decoder():
                 while not self._stop.is_set() and not ka_stop.is_set():
@@ -536,7 +549,7 @@ class CameraHub:
                         p = self._q.get(timeout=0.5)
                     except queue.Empty:
                         continue
-                    self._feed_stream(p, ctx)
+                    self._feed_stream(p, None)
 
             self._dec_thread = threading.Thread(target=_decoder, name="qianniao_decode", daemon=True)
             self._dec_thread.start()
@@ -555,9 +568,19 @@ class CameraHub:
                     if idle > 35:
                         raise RuntimeError("视频流持续无新帧，重连 PPCS 会话")
                     continue
-                self._handle(d, ctx=ctx)
+                self._handle(d, ctx=True)
+                if self._ff.poll() is not None:
+                    raise RuntimeError("ffmpeg 解码进程退出，重连")
         finally:
             ka_stop.set()
+            ff = getattr(self, "_ff", None)
+            if ff:
+                try:
+                    ff.stdin.close()
+                except Exception:
+                    pass
+                ff.terminate()
+                self._ff = None
             sock = self._sock
             self._sock = None
             if sock:
@@ -565,6 +588,42 @@ class CameraHub:
                     sock.close()
                 except OSError:
                     pass
+
+    def _ff_reader(self, proc):
+        """从 ffmpeg stdout 读取 JPEG 流，按 SOI/EOI 切帧。"""
+        buf = bytearray()
+        last = None
+        try:
+            while True:
+                chunk = proc.stdout.read(16384)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    start = buf.find(b"\xff\xd8")
+                    if start < 0:
+                        del buf[:-1]
+                        break
+                    end = buf.find(b"\xff\xd9", start + 2)
+                    if end < 0:
+                        if start > 0:
+                            del buf[:start]
+                        break
+                    self.jpeg = bytes(buf[start:end + 2])
+                    del buf[:end + 2]
+                    now = time.monotonic()
+                    self._decoded_window.append(now)
+                    while self._decoded_window and now - self._decoded_window[0] > 5:
+                        self._decoded_window.popleft()
+                    self.status["decoded"] += 1
+                    self.status["fps"] = round(len(self._decoded_window) / 5.0, 1)
+                    self.status["last_frame_at"] = time.time()
+                    if last is not None:
+                        self.status["last_frame_ms"] = round((now - last) * 1000)
+                    last = now
+                    self._notify()
+        except Exception:
+            pass
 
     def ptz_start(self, direction: str):
         """Start continuous PTZ movement without blocking the video loop."""
@@ -624,13 +683,21 @@ class CameraHub:
                 self._resp_cond.notify_all()
             return
         if ch == 2 and not login_only and ctx is not None:
+            _is_i = p[:4] == struct.pack("<I", START_FRAME_FLAG)
+            if not _is_i and self._q.qsize() > 40:
+                # 拥塞时优先丢弃 P 块（丢 P 只损失流畅度，丢 I 会断参考链）
+                self.status["q_drops"] = self.status.get("q_drops", 0) + 1
+                return
             try:
                 self._q.put_nowait(p)
+                self.status["q_size"] = self._q.qsize()
             except queue.Full:
-                try:
-                    self._q.get_nowait()
-                except queue.Empty:
-                    pass
+                self.status["q_drops"] = self.status.get("q_drops", 0) + 1
+                if not _is_i:
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        pass
                 try:
                     self._q.put_nowait(p)
                 except queue.Full:
@@ -664,7 +731,7 @@ class CameraHub:
             del buf[:32 + length]
             if flag not in VIDEO_FLAGS or codec not in (3, 5):
                 continue
-            key = (flag, length, pts, ftype)
+            key = (flag, length, pts, ftype, fcount)
             if key in self._seen:
                 continue
             self._seen.append(key)
@@ -675,25 +742,10 @@ class CameraHub:
                 self.recorder.feed(payload)
                 self._sync_backup_status()
             try:
-                for pkt in ctx.parse(payload):
-                    for frame in ctx.decode(pkt):
-                        img = frame.to_image()
-                        if img.width > 1280:
-                            ratio = 1280 / img.width
-                            img = img.resize((1280, int(img.height * ratio)), Image.Resampling.BILINEAR)
-                        out = io.BytesIO()
-                        img.save(out, format="JPEG", quality=82)
-                        self.jpeg = out.getvalue()
-                        self.status["decoded"] += 1
-                        now = time.monotonic()
-                        self._decoded_window.append(now)
-                        while self._decoded_window and now - self._decoded_window[0] > 5:
-                            self._decoded_window.popleft()
-                        self.status["fps"] = round(len(self._decoded_window) / 5.0, 1)
-                        self._notify()
+                self._ff.stdin.write(payload)
             except Exception as ex:  # noqa: BLE001
                 self.status["errors"] += 1
-                _LOGGER.debug("HEVC 解码异常: %s", ex)
+                _LOGGER.debug("ffmpeg 管道写入失败: %s", ex)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
