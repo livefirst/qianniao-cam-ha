@@ -90,6 +90,8 @@ class BackupPlayerCard extends HTMLElement {
     this._token = 0;
     this._playing = false;
     this._dragging = false;
+    this._seekPending = false;
+    this._loadedSegP = null;
     this._segs = [];
     this._idx = -1;
     this._cursor = 0;
@@ -129,6 +131,7 @@ class BackupPlayerCard extends HTMLElement {
     this._v.addEventListener("timeupdate", () => this._onTime());
     this._v.addEventListener("ended", () => this._onEnded(this._token));
     this._v.addEventListener("error", () => {
+      this._seekPending = false;
       if (this._v.src) this._err.textContent = "片段读取失败，请点刷新重试";
     });
     this._applySource();
@@ -167,6 +170,8 @@ class BackupPlayerCard extends HTMLElement {
   async load(force = false) {
     this._token++;
     this._playing = false;
+    this._seekPending = false;
+    this._loadedSegP = null;
     this._v.pause();
     this._v.removeAttribute("src");
     this._v.load();
@@ -202,6 +207,8 @@ class BackupPlayerCard extends HTMLElement {
     if (!day) return;
     this._token++;
     this._playing = false;
+    this._seekPending = false;
+    this._loadedSegP = null;
     this._v.pause();
     this._play.textContent = "▶ 播放";
     this._err.textContent = "";
@@ -293,21 +300,52 @@ class BackupPlayerCard extends HTMLElement {
   async _loadSegment(i, offset) {
     const seg = this._segs[i];
     if (!seg) return;
+    this._err.textContent = "";
+    this._info.textContent = `${this._day.value} · 片段 ${i + 1}/${this._segs.length} · ${seg.name}`;
+    if (this._loadedSegP === seg.p && this._v.src) {
+      // 同片段内拖动：直接原生 seek（服务端 Range 已验证），无需重载
+      this._seekPending = false;
+      const dur = Number(this._v.duration);
+      const cap = Number.isFinite(dur) && dur > 0 ? dur - 0.15 : offset;
+      const off = Math.max(0, Math.min(offset, Math.max(0, cap)));
+      try { this._v.currentTime = off; } catch (e) { }
+      if (this._playing) this._v.play().catch(() => { });
+      return;
+    }
     const tok = ++this._token;
     this._v.pause();
     this._pendingOffset = offset;
     this._pendingToken = tok;
-    this._err.textContent = "";
-    this._info.textContent = `${this._day.value} · 片段 ${i + 1}/${this._segs.length} · ${seg.name}`;
+    this._seekPending = true;
     try {
       const url = await this._segUrl(seg);
       if (tok !== this._pendingToken) return;
+      this._loadedSegP = null;
       this._v.src = url;
       this._v.load();
       this._v.playbackRate = Number(this._speed.value);
     } catch (ex) {
-      if (tok === this._pendingToken) this._err.textContent = `获取播放地址失败: ${ex.message}`;
+      if (tok === this._pendingToken) { this._seekPending = false; this._err.textContent = `获取播放地址失败: ${ex.message}`; }
     }
+  }
+
+  _applyOffset() {
+    const v = this._v;
+    const off = Math.max(0, this._pendingOffset || 0);
+    try {
+      if (v.seekable && v.seekable.length) {
+        const s0 = v.seekable.start(0);
+        const s1 = v.seekable.end(v.seekable.length - 1);
+        const target = Math.min(off, Math.max(0, s1 - 0.15));
+        if (target >= s0 && target <= s1) {
+          v.currentTime = target;
+          return true;
+        }
+        return false;
+      }
+      v.currentTime = off;
+      return true;
+    } catch (e) { return false; }
   }
 
   _onMeta(tok) {
@@ -322,14 +360,31 @@ class BackupPlayerCard extends HTMLElement {
       seg.approx = false;
       this._markCover(this._idx);
     }
-    const offset = Math.max(0, Math.min(this._pendingOffset || 0, Math.max(0, real - 0.15)));
-    try { this._v.currentTime = offset; } catch (e) { /* ignore */ }
-    if (this._playing) this._v.play().catch(() => {});
+    if (this._applyOffset()) {
+      this._seekPending = false;
+      this._loadedSegP = seg.p;
+      if (this._playing) this._v.play().catch(() => { });
+      return;
+    }
+    if (this._offsetRetry) this._v.removeEventListener("progress", this._offsetRetry);
+    this._offsetRetry = () => {
+      if (tok !== this._pendingToken) {
+        this._v.removeEventListener("progress", this._offsetRetry);
+        return;
+      }
+      if (this._applyOffset()) {
+        this._seekPending = false;
+        this._loadedSegP = seg.p;
+        this._v.removeEventListener("progress", this._offsetRetry);
+        if (this._playing) this._v.play().catch(() => { });
+      }
+    };
+    this._v.addEventListener("progress", this._offsetRetry);
   }
 
   _onTime() {
     const seg = this._segs[this._idx];
-    if (!seg || this._dragging) return;
+    if (!seg || this._dragging || this._seekPending) return;
     const real = Number(this._v.duration);
     const ratio = Number.isFinite(real) && real > 0 ? seg.dur / real : 1;
     this._cursor = seg.t0 + this._v.currentTime * ratio;
