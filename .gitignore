@@ -1,0 +1,20 @@
+# ── 代码与配置/数据分离：只提交代码，运行期数据一律不入库 ──
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.swp
+*.swo
+*~
+
+# HA 运行期配置与数据（.storage 里有设备密码/token/session cookie 等）
+.storage/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.har
+*.cookie
+*.cookies
+.env
+config_entries*
