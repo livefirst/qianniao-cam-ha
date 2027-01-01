@@ -270,6 +270,9 @@ class BackupPlayerCard extends HTMLElement {
   }
 
   seekTo(t) {
+    t = Number(t);
+    // Slider events pass seconds-of-day (0..86399); other callers pass epoch.
+    if (Number.isFinite(t) && t < 1e7) t = this._dayStart() + t;
     const i = this._findIndex(t);
     if (i < 0) return;
     const seg = this._segs[i];
